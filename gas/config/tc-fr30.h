@@ -46,6 +46,12 @@
 struct fix;
 extern bool fr30_fix_adjustable (struct fix *);
 
+#define TC_FORCE_RELOCATION(FIX) fr30_force_relocation (FIX)
+extern int fr30_force_relocation (struct fix *);
+
+#define elf_tc_final_processing fr30_elf_final_processing
+extern void fr30_elf_final_processing (void);
+
 #define tc_gen_reloc gas_cgen_tc_gen_reloc
 
 /* Call md_pcrel_from_section(), not md_pcrel_from().  */

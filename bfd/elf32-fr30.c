@@ -685,6 +685,420 @@ fr30_elf_check_relocs (bfd *abfd,
 
   return true;
 }
+
+/* Return true if the 16-bit FR30 delay-slot instruction (B0, B1) may read
+   general register REG.  Conservative on uncommon opcodes.  */
+
+static bool
+fr30_delay_slot_reads_reg (unsigned char b0, unsigned char b1, unsigned int reg)
+{
+  unsigned int hi = b0 & 0xf0;
+  unsigned int rj = (b1 >> 4) & 0x0f;
+  unsigned int ri = b1 & 0x0f;
+
+  /* nop */
+  if (b0 == 0x9f && b1 == 0xa0)
+    return false;
+  /* ldi:8 #i8, Ri */
+  if (hi == 0xc0)
+    return false;
+  /* addsp #s10 */
+  if (b0 == 0xa3)
+    return false;
+  /* ld/lduh/ldub @(r14, disp), Ri */
+  if (hi == 0x20 || hi == 0x40 || hi == 0x60)
+    return false;
+  /* st/sth/stb Ri, @(r14, disp) */
+  if (hi == 0x30 || hi == 0x50 || hi == 0x70)
+    return ri == reg;
+  /* ld @(r15, udisp6), Ri */
+  if (b0 == 0x03)
+    return false;
+  /* st Ri, @(r15, udisp6) */
+  if (b0 == 0x13)
+    return ri == reg;
+  /* mov Rj, Ri */
+  if (b0 == 0x8b)
+    return rj == reg;
+  /* add/add2/addn/addn2/cmp/cmp2/lsl/lsl2/lsr/lsr2/asr/asr2 #u4, Ri */
+  if ((b0 >= 0xa4 && b0 <= 0xab) || (b0 >= 0xb4 && b0 <= 0xb7))
+    return ri == reg;
+  /* ld/lduh/ldub @(r13, Rj), Ri */
+  if (b0 == 0x00 || b0 == 0x01 || b0 == 0x02)
+    return reg == 13 || rj == reg;
+  /* st/sth/stb Ri, @(r13, Rj) */
+  if (b0 == 0x10 || b0 == 0x11 || b0 == 0x12)
+    return reg == 13 || rj == reg || ri == reg;
+  /* ld/lduh/ldub @Rj, Ri */
+  if (b0 == 0x04 || b0 == 0x05 || b0 == 0x06)
+    return rj == reg;
+  /* st/sth/stb Ri, @Rj */
+  if (b0 == 0x14 || b0 == 0x15 || b0 == 0x16)
+    return rj == reg || ri == reg;
+
+  /* Conservative fallback for all other 16-bit instructions.  */
+  return reg == 13 || rj == reg || ri == reg;
+}
+
+/* Delete COUNT bytes at ADDR in SEC during relaxation, updating relocs and
+   local/global symbol values and sizes.  */
+
+static bool
+fr30_elf_relax_delete_bytes (bfd *abfd,
+			     asection *sec,
+			     bfd_vma addr,
+			     int count)
+{
+  Elf_Internal_Shdr *symtab_hdr;
+  unsigned int sec_shndx;
+  bfd_byte *contents;
+  Elf_Internal_Rela *irel;
+  Elf_Internal_Rela *irelend;
+  bfd_vma toaddr;
+  Elf_Internal_Sym *isym;
+  Elf_Internal_Sym *isymend;
+  Elf_Internal_Sym *intsyms;
+  struct elf_link_hash_entry **sym_hashes;
+  struct elf_link_hash_entry **end_hashes;
+  unsigned int symcount;
+
+  contents = elf_section_data (sec)->this_hdr.contents;
+  toaddr = sec->size;
+
+  if (! _bfd_elf_relax_delete_range_ok (abfd, sec, addr, count, toaddr))
+    return false;
+
+  memmove (contents + addr, contents + addr + count,
+	   (size_t) (toaddr - addr - count));
+  sec->size -= count;
+
+  symtab_hdr = &elf_symtab_hdr (abfd);
+  intsyms = (Elf_Internal_Sym *) symtab_hdr->contents;
+  sec_shndx = _bfd_elf_section_from_bfd_section (abfd, sec);
+
+  /* Adjust reloc offsets (and section-relative addends into SEC).  */
+  irel = elf_section_data (sec)->relocs;
+  irelend = irel + sec->reloc_count;
+  for (; irel < irelend; irel++)
+    {
+      if (irel->r_offset > addr && irel->r_offset < toaddr)
+	irel->r_offset -= count;
+
+      unsigned long r_symndx = ELF32_R_SYM (irel->r_info);
+      if (r_symndx < symtab_hdr->sh_info)
+	{
+	  Elf_Internal_Sym *rsym = intsyms + r_symndx;
+	  if (ELF_ST_TYPE (rsym->st_info) == STT_SECTION
+	      && rsym->st_shndx == sec_shndx
+	      && irel->r_addend > addr
+	      && irel->r_addend < toaddr)
+	    irel->r_addend -= count;
+	}
+    }
+
+  /* Adjust local symbols defined in SEC.  */
+  isym = intsyms;
+  isymend = isym + symtab_hdr->sh_info;
+  for (; isym < isymend; isym++)
+    {
+      if (isym->st_shndx == sec_shndx)
+	{
+	  if (isym->st_value > addr && isym->st_value < toaddr)
+	    isym->st_value -= count;
+	  else if (isym->st_value <= addr
+		   && isym->st_value + isym->st_size > addr
+		   && isym->st_value + isym->st_size <= toaddr)
+	    isym->st_size -= count;
+	}
+    }
+
+  /* Adjust global symbols defined in SEC.  */
+  symcount = (symtab_hdr->sh_size / sizeof (Elf32_External_Sym)
+	      - symtab_hdr->sh_info);
+  sym_hashes = elf_sym_hashes (abfd);
+  end_hashes = sym_hashes + symcount;
+  for (; sym_hashes < end_hashes; sym_hashes++)
+    {
+      struct elf_link_hash_entry *sym_hash = *sym_hashes;
+      if (sym_hash
+	  && (sym_hash->root.type == bfd_link_hash_defined
+	      || sym_hash->root.type == bfd_link_hash_defweak)
+	  && sym_hash->root.u.def.section == sec)
+	{
+	  if (sym_hash->root.u.def.value > addr
+	      && sym_hash->root.u.def.value < toaddr)
+	    sym_hash->root.u.def.value -= count;
+	  else if (sym_hash->root.u.def.value <= addr
+		   && sym_hash->root.u.def.value + sym_hash->size > addr
+		   && sym_hash->root.u.def.value + sym_hash->size <= toaddr)
+	    sym_hash->size -= count;
+	}
+    }
+
+  return true;
+}
+
+/* Relax contiguous `ldi:32/_20 sym, rN; call[:d] @rN` sequences into
+   PC-relative 2-byte `call[:d] label12` (R_FR30_12_PCREL) when target is
+   within +-2 KB in the same output section and rN is caller-clobbered.  */
+
+static bool
+fr30_elf_relax_section (bfd *abfd,
+			asection *sec,
+			struct bfd_link_info *link_info,
+			bool *again)
+{
+  Elf_Internal_Shdr *symtab_hdr;
+  Elf_Internal_Rela *internal_relocs;
+  Elf_Internal_Rela *irel;
+  Elf_Internal_Rela *irelend;
+  bfd_byte *contents = NULL;
+  Elf_Internal_Sym *isymbuf = NULL;
+  unsigned int sec_shndx;
+
+  *again = false;
+
+  if (bfd_link_relocatable (link_info)
+      || (elf_elfheader (abfd)->e_flags & 1) == 0
+      || (sec->flags & SEC_RELOC) == 0
+      || (sec->flags & SEC_CODE) == 0
+      || sec->reloc_count == 0
+      || sec->size < 6)
+    return true;
+
+  symtab_hdr = &elf_symtab_hdr (abfd);
+  internal_relocs = (_bfd_elf_link_read_relocs
+		     (abfd, sec, NULL, NULL, link_info->keep_memory));
+  if (internal_relocs == NULL)
+    goto error_return;
+
+  if (elf_section_data (sec)->this_hdr.contents != NULL)
+    contents = elf_section_data (sec)->this_hdr.contents;
+  else
+    {
+      if (!bfd_malloc_and_get_section (abfd, sec, &contents))
+	goto error_return;
+    }
+
+  isymbuf = (Elf_Internal_Sym *) symtab_hdr->contents;
+  if (isymbuf == NULL && symtab_hdr->sh_info != 0)
+    {
+      isymbuf = bfd_elf_get_elf_syms (abfd, symtab_hdr,
+				      symtab_hdr->sh_info, 0,
+				      NULL, NULL, NULL);
+      if (isymbuf == NULL)
+	goto error_return;
+    }
+
+  sec_shndx = _bfd_elf_section_from_bfd_section (abfd, sec);
+  irelend = internal_relocs + sec->reloc_count;
+
+  for (irel = internal_relocs; irel < irelend; irel++)
+    {
+      unsigned int r_type = ELF32_R_TYPE (irel->r_info);
+      unsigned int ldi_len;
+      unsigned int reg;
+      bfd_vma off = irel->r_offset;
+      bfd_vma call_off;
+      bool is_delayed;
+      bfd_vma symval;
+      asection *sym_sec;
+      bfd_vma dot;
+      bfd_signed_vma srel;
+      bool blocked;
+
+      if (r_type == R_FR30_48)
+	{
+	  if (off + 8 > sec->size
+	      || contents[off] != 0x9f
+	      || (contents[off + 1] & 0xf0) != 0x80)
+	    continue;
+	  reg = contents[off + 1] & 0x0f;
+	  ldi_len = 6;
+	}
+      else if (r_type == R_FR30_20)
+	{
+	  if (off + 6 > sec->size
+	      || contents[off] != 0x9b)
+	    continue;
+	  reg = contents[off + 1] & 0x0f;
+	  ldi_len = 4;
+	}
+      else
+	continue;
+
+      /* Only relax caller-clobbered non-argument registers: r0..r3, r12, r13.  */
+      if (((1u << reg) & 0x300fu) == 0)
+	continue;
+
+      call_off = off + ldi_len;
+      if (contents[call_off] == 0x97 && contents[call_off + 1] == (0x10 | reg))
+	is_delayed = false;
+      else if (contents[call_off] == 0x9f
+	       && contents[call_off + 1] == (0x10 | reg))
+	is_delayed = true;
+      else
+	continue;
+
+      if (is_delayed)
+	{
+	  if (call_off + 4 > sec->size)
+	    continue;
+	  if (fr30_delay_slot_reads_reg (contents[call_off + 2],
+					 contents[call_off + 3], reg))
+	    continue;
+	}
+
+      /* Do not delete if another reloc falls inside (off, call_off + 2).  */
+      blocked = false;
+      for (Elf_Internal_Rela *r2 = internal_relocs; r2 < irelend; r2++)
+	{
+	  if (r2 != irel
+	      && r2->r_offset > off
+	      && r2->r_offset < call_off + 2)
+	    {
+	      blocked = true;
+	      break;
+	    }
+	}
+      if (blocked)
+	continue;
+
+      /* Do not delete if any local or global symbol points into (off, call_off].  */
+      for (unsigned int i = 0; i < symtab_hdr->sh_info; i++)
+	{
+	  if (isymbuf[i].st_shndx == sec_shndx
+	      && ELF_ST_TYPE (isymbuf[i].st_info) != STT_SECTION
+	      && isymbuf[i].st_value > off
+	      && isymbuf[i].st_value <= call_off)
+	    {
+	      blocked = true;
+	      break;
+	    }
+	}
+      if (blocked)
+	continue;
+
+      {
+	unsigned int symcount = (symtab_hdr->sh_size / sizeof (Elf32_External_Sym)
+				 - symtab_hdr->sh_info);
+	struct elf_link_hash_entry **sh = elf_sym_hashes (abfd);
+	for (unsigned int i = 0; i < symcount; i++)
+	  {
+	    struct elf_link_hash_entry *h = sh[i];
+	    if (h
+		&& (h->root.type == bfd_link_hash_defined
+		    || h->root.type == bfd_link_hash_defweak)
+		&& h->root.u.def.section == sec
+		&& h->root.u.def.value > off
+		&& h->root.u.def.value <= call_off)
+	      {
+		blocked = true;
+		break;
+	      }
+	  }
+      }
+      if (blocked)
+	continue;
+
+      /* Resolve target symbol value and section.  */
+      unsigned long r_symndx = ELF32_R_SYM (irel->r_info);
+      if (r_symndx < symtab_hdr->sh_info)
+	{
+	  Elf_Internal_Sym *isym = isymbuf + r_symndx;
+	  sym_sec = bfd_section_from_elf_index (abfd, isym->st_shndx);
+	  if (sym_sec == NULL || sym_sec->output_section == NULL)
+	    continue;
+	  symval = (sym_sec->output_section->vma
+		    + sym_sec->output_offset
+		    + isym->st_value);
+	}
+      else
+	{
+	  struct elf_link_hash_entry *h =
+	    elf_sym_hashes (abfd)[r_symndx - symtab_hdr->sh_info];
+	  while (h->root.type == bfd_link_hash_indirect
+		 || h->root.type == bfd_link_hash_warning)
+	    h = (struct elf_link_hash_entry *) h->root.u.i.link;
+	  if (h->root.type != bfd_link_hash_defined
+	      && h->root.type != bfd_link_hash_defweak)
+	    continue;
+	  sym_sec = h->root.u.def.section;
+	  if (sym_sec == NULL || sym_sec->output_section == NULL)
+	    continue;
+	  symval = (sym_sec->output_section->vma
+		    + sym_sec->output_offset
+		    + h->root.u.def.value);
+	}
+
+      /* Stay within the same output section so shrinking is strictly monotonic.  */
+      if (sym_sec->output_section != sec->output_section)
+	continue;
+
+      symval += irel->r_addend;
+      dot = sec->output_section->vma + sec->output_offset + off;
+      srel = (bfd_signed_vma) symval - (bfd_signed_vma) (dot + 2);
+
+      /* If the target lies later in this same input section, deleting
+	 ldi_len bytes pulls it closer by ldi_len.  */
+      if (sym_sec == sec
+	  && symval > sec->output_section->vma + sec->output_offset + off)
+	srel -= (bfd_signed_vma) ldi_len;
+
+      if ((srel & 1) != 0 || srel < -2048 || srel > 2046)
+	continue;
+
+      /* Pin cached buffers so subsequent passes and relocate_section see edits.  */
+      elf_section_data (sec)->relocs = internal_relocs;
+      elf_section_data (sec)->this_hdr.contents = contents;
+      symtab_hdr->contents = (unsigned char *) isymbuf;
+
+      /* Rewrite to 2-byte `call label12` / `call:d label12` + R_FR30_12_PCREL.  */
+      contents[off] = is_delayed ? 0xd8 : 0xd0;
+      contents[off + 1] = 0x00;
+      irel->r_info = ELF32_R_INFO (r_symndx, R_FR30_12_PCREL);
+
+      if (!fr30_elf_relax_delete_bytes (abfd, sec, off + 2, (int) ldi_len))
+	goto error_return;
+
+      *again = true;
+    }
+
+  if (isymbuf != NULL
+      && symtab_hdr->contents != (unsigned char *) isymbuf)
+    {
+      if (!link_info->keep_memory)
+	free (isymbuf);
+      else
+	symtab_hdr->contents = (unsigned char *) isymbuf;
+    }
+
+  if (contents != NULL
+      && elf_section_data (sec)->this_hdr.contents != contents)
+    {
+      if (!link_info->keep_memory)
+	free (contents);
+      else
+	elf_section_data (sec)->this_hdr.contents = contents;
+    }
+
+  if (elf_section_data (sec)->relocs != internal_relocs)
+    free (internal_relocs);
+
+  return true;
+
+ error_return:
+  if (isymbuf != NULL
+      && symtab_hdr->contents != (unsigned char *) isymbuf)
+    free (isymbuf);
+  if (contents != NULL
+      && elf_section_data (sec)->this_hdr.contents != contents)
+    free (contents);
+  if (internal_relocs != NULL
+      && elf_section_data (sec)->relocs != internal_relocs)
+    free (internal_relocs);
+  return false;
+}
 
 #define ELF_ARCH		bfd_arch_fr30
 #define ELF_MACHINE_CODE	EM_FR30
@@ -705,5 +1119,6 @@ fr30_elf_check_relocs (bfd *abfd,
 
 #define bfd_elf32_bfd_reloc_type_lookup		fr30_reloc_type_lookup
 #define bfd_elf32_bfd_reloc_name_lookup		fr30_reloc_name_lookup
+#define bfd_elf32_bfd_relax_section		fr30_elf_relax_section
 
 #include "elf32-target.h"

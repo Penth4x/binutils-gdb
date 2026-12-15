@@ -54,21 +54,38 @@ const char line_separator_chars[] = "|";
 const char EXP_CHARS[]            = "eE";
 const char FLT_CHARS[]            = "dD";
 
+enum options
+{
+  OPTION_RELAX = OPTION_MD_BASE,
+  OPTION_NO_RELAX
+};
+
 #define FR30_SHORTOPTS ""
 const char md_shortopts[] = FR30_SHORTOPTS;
 
 const struct option md_longopts[] =
 {
+  {"mrelax", no_argument, NULL, OPTION_RELAX},
+  {"mno-relax", no_argument, NULL, OPTION_NO_RELAX},
+  {"relax", no_argument, NULL, OPTION_RELAX},
+  {"no-relax", no_argument, NULL, OPTION_NO_RELAX},
   {NULL, no_argument, NULL, 0}
 };
 const size_t md_longopts_size = sizeof (md_longopts);
 
+static int fr30_relax = 0;
+
 int
-md_parse_option (int c ATTRIBUTE_UNUSED,
-		 const char *arg ATTRIBUTE_UNUSED)
+md_parse_option (int c, const char *arg ATTRIBUTE_UNUSED)
 {
   switch (c)
     {
+    case OPTION_RELAX:
+      fr30_relax = 1;
+      break;
+    case OPTION_NO_RELAX:
+      fr30_relax = 0;
+      break;
     default:
       return 0;
     }
@@ -79,6 +96,15 @@ void
 md_show_usage (FILE * stream)
 {
   fprintf (stream, _(" FR30 specific command line options:\n"));
+  fprintf (stream, _("  -mrelax                 keep relocs for linker relaxation\n"));
+  fprintf (stream, _("  -mno-relax              disable linker relaxation reloc preservation (default)\n"));
+}
+
+void
+fr30_elf_final_processing (void)
+{
+  if (fr30_relax)
+    elf_elfheader (stdoutput)->e_flags |= 1;
 }
 
 /* The target specific pseudo-ops which we support.  */
@@ -272,11 +298,12 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED,
 long
 md_pcrel_from_section (fixS * fixP, segT sec)
 {
-  if (fixP->fx_addsy != NULL
-      && (! S_IS_DEFINED (fixP->fx_addsy)
-	  || S_GET_SEGMENT (fixP->fx_addsy) != sec))
-    /* The symbol is undefined (or is defined but not in this section).
-       Let the linker figure it out.  */
+  if (fr30_relax
+      || (fixP->fx_addsy != NULL
+	  && (! S_IS_DEFINED (fixP->fx_addsy)
+	      || S_GET_SEGMENT (fixP->fx_addsy) != sec)))
+    /* The symbol is undefined, in another section, or linker relaxation
+       may shrink this section.  Let the linker figure it out.  */
     return 0;
 
   return (fixP->fx_frag->fr_address + fixP->fx_where) & ~1;
@@ -409,12 +436,63 @@ fr30_is_colon_insn (char *start, char *nul_char)
   return 0;
 }
 
+int
+fr30_force_relocation (fixS * fixp)
+{
+  if (fixp->fx_subsy != NULL)
+    return generic_force_reloc (fixp);
+
+  if (fr30_relax)
+    {
+      int reloc = fixp->fx_r_type;
+      if (reloc >= (int) BFD_RELOC_UNUSED)
+	{
+	  reloc -= (int) BFD_RELOC_UNUSED;
+	  switch (reloc)
+	    {
+	    case FR30_OPERAND_LABEL9:
+	    case FR30_OPERAND_LABEL12:
+	    case FR30_OPERAND_I32:
+	    case FR30_OPERAND_I20:
+	      return 1;
+	    default:
+	      break;
+	    }
+	}
+      else
+	{
+	  switch (fixp->fx_r_type)
+	    {
+	    case BFD_RELOC_FR30_9_PCREL:
+	    case BFD_RELOC_FR30_12_PCREL:
+	    case BFD_RELOC_FR30_48:
+	    case BFD_RELOC_FR30_20:
+	    case BFD_RELOC_32:
+	      return 1;
+	    default:
+	      break;
+	    }
+	}
+    }
+
+  return generic_force_reloc (fixp);
+}
+
 bool
 fr30_fix_adjustable (fixS * fixP)
 {
   /* We need the symbol name for the VTABLE entries.  */
   if (fixP->fx_r_type == BFD_RELOC_VTABLE_INHERIT
       || fixP->fx_r_type == BFD_RELOC_VTABLE_ENTRY)
+    return 0;
+
+  /* When relaxing, keep symbols inside code sections unadjusted so linker
+     relaxation updates their addresses cleanly (including .rodata jump
+     table refs and PC-relative branches).  */
+  if (fr30_relax
+      && fixP->fx_addsy != NULL
+      && S_IS_DEFINED (fixP->fx_addsy)
+      && (S_GET_SEGMENT (fixP->fx_addsy)->flags & SEC_CODE) != 0)
     return 0;
 
   return 1;
