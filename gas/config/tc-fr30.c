@@ -298,12 +298,14 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED,
 long
 md_pcrel_from_section (fixS * fixP, segT sec)
 {
-  if (fr30_relax
+  if (TC_FORCE_RELOCATION (fixP)
       || (fixP->fx_addsy != NULL
 	  && (! S_IS_DEFINED (fixP->fx_addsy)
 	      || S_GET_SEGMENT (fixP->fx_addsy) != sec)))
-    /* The symbol is undefined, in another section, or linker relaxation
-       may shrink this section.  Let the linker figure it out.  */
+    /* The symbol is undefined, in another section, or we are forced to emit
+       a relocation (e.g., global/weak symbol or linker relaxation).  Since the
+       FR30 PC-relative relocs are RELA with pcrel_offset, the linker subtracts
+       r_offset itself; return 0 here so the PC is not subtracted twice.  */
     return 0;
 
   return (fixP->fx_frag->fr_address + fixP->fx_where) & ~1;
